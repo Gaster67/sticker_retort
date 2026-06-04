@@ -1,7 +1,19 @@
 """pytest 共享夹具"""
+import os
 import sys
 from pathlib import Path
 import pytest
+
+# Fix: torch DLL loading fails on Windows when modules are loaded from
+# paths containing non-ASCII characters. Add torch lib to DLL search path.
+if sys.platform == "win32":
+    try:
+        import torch
+        _torch_lib = Path(torch.__file__).parent / "lib"
+        if _torch_lib.exists():
+            os.add_dll_directory(str(_torch_lib))
+    except Exception:
+        pass
 
 # 确保项目根目录在 sys.path
 PROJECT_ROOT = Path(__file__).parent.parent
