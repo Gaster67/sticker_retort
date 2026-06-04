@@ -1,5 +1,7 @@
 """FAISS 索引管理 — 构建、加载、保存、搜索"""
 import json
+import shutil
+import tempfile
 from pathlib import Path
 import numpy as np
 import faiss
@@ -55,7 +57,15 @@ class StickerIndex:
     def save(self) -> None:
         if self._index is None:
             return
-        faiss.write_index(self._index, str(self._index_dir / "index.faiss"))
+        # FAISS C++ 不支持中文路径 → 写到临时文件再移动
+        tmp = tempfile.NamedTemporaryFile(suffix=".faiss", delete=False)
+        tmp.close()
+        try:
+            faiss.write_index(self._index, tmp.name)
+            shutil.move(tmp.name, str(self._index_dir / "index.faiss"))
+        finally:
+            if Path(tmp.name).exists():
+                Path(tmp.name).unlink()
         with open(self._index_dir / "paths.json", "w", encoding="utf-8") as f:
             json.dump(self._image_paths, f, ensure_ascii=False)
 
@@ -64,6 +74,13 @@ class StickerIndex:
         paths_file = self._index_dir / "paths.json"
         if not index_file.exists() or not paths_file.exists():
             raise FileNotFoundError("Index file or paths file not found")
-        self._index = faiss.read_index(str(index_file))
+        # FAISS C++ 不支持中文路径 → 复制到临时文件再读取
+        tmp = tempfile.NamedTemporaryFile(suffix=".faiss", delete=False)
+        tmp.close()
+        try:
+            shutil.copy2(str(index_file), tmp.name)
+            self._index = faiss.read_index(tmp.name)
+        finally:
+            Path(tmp.name).unlink()
         with open(paths_file, "r", encoding="utf-8") as f:
             self._image_paths = json.load(f)
