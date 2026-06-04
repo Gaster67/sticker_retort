@@ -23,10 +23,10 @@ POPUP_TIMEOUT_SEC = 10.0        # 悬浮窗超时关闭(秒)
 THUMBNAIL_SIZE = 80             # 缩略图尺寸(像素)
 
 # ---- 情绪关键词(对抗区) ----
-RETORT_EMOTIONS = ["不屑", "反击", "嫌弃", "碾压", "嘲笑", "冷漠"]
+RETORT_EMOTIONS = ("不屑", "反击", "嫌弃", "碾压", "嘲笑", "冷漠")
 
 # ---- 默认模式 ----
 DEFAULT_MODE = "manual"         # "manual"(弹窗候选) | "auto"(全自动)
 
 # ---- 库目录(用户可追加) ----
-STICKER_DIRS = [str(BUILTIN_DIR)]
+STICKER_DIRS = [BUILTIN_DIR]
