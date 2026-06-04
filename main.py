@@ -23,7 +23,7 @@ def build_index(encoder, index):
         d = Path(sticker_dir)
         if d.exists():
             for ext in ("*.png", "*.jpg", "*.jpeg", "*.gif", "*.webp"):
-                sticker_paths.extend(d.glob(ext))
+                sticker_paths.extend(d.rglob(ext))
 
     if not sticker_paths:
         print("未找到表情包文件，跳过索引构建")

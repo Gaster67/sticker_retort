@@ -22,8 +22,8 @@ def collect_stickers(dirs: list) -> list[Path]:
             print(f"目录不存在，跳过: {d}")
             continue
         for ext in ("*.png", "*.jpg", "*.jpeg", "*.gif", "*.webp", "*.bmp"):
-            paths.extend(directory.glob(ext))
-            paths.extend(directory.glob(ext.upper()))
+            paths.extend(directory.rglob(ext))
+            paths.extend(directory.rglob(ext.upper()))
     return sorted(set(paths))
 
 
