@@ -1,3 +1,4 @@
+# -*- coding: utf-8 -*-
 """pytest 共享夹具"""
 import os
 import sys
@@ -6,7 +7,9 @@ import pytest
 
 # Fix: torch DLL loading fails on Windows when modules are loaded from
 # paths containing non-ASCII characters. Add torch lib to DLL search path.
+# Also handle OpenMP duplicate lib conflict (libomp.dll vs libiomp5md.dll).
 if sys.platform == "win32":
+    os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
     try:
         import torch
         _torch_lib = Path(torch.__file__).parent / "lib"
