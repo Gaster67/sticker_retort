@@ -8,17 +8,29 @@ from engine.cooldown import SentStickerCache
 class FakeEncoder:
     dim = 512
 
+    @staticmethod
+    def _normalize(v: np.ndarray) -> np.ndarray:
+        """L2 归一化，模拟 CLIP 输出。"""
+        if v.ndim == 1:
+            return (v / (np.linalg.norm(v) + 1e-8)).astype(np.float32)
+        norms = np.linalg.norm(v, axis=1, keepdims=True) + 1e-8
+        return (v / norms).astype(np.float32)
+
     def encode_image(self, img):
-        return np.random.randn(512).astype(np.float32)
+        return self._normalize(np.random.randn(512).astype(np.float32))
 
     def encode_texts(self, texts):
-        return np.random.randn(len(texts), 512).astype(np.float32)
+        return self._normalize(np.random.randn(len(texts), 512).astype(np.float32))
 
 
 class FakeIndex:
     def __init__(self, n=10):
         self._n = n
         self._paths = [f"/fake/sticker_{i}.png" for i in range(n)]
+        # 预生成向量供 reconstruct 使用（归一化，模拟 CLIP 输出）
+        raw = np.random.randn(n, 512).astype(np.float32)
+        norms = np.linalg.norm(raw, axis=1, keepdims=True) + 1e-8
+        self._vecs = (raw / norms).astype(np.float32)
 
     @property
     def size(self):
@@ -32,6 +44,9 @@ class FakeIndex:
 
     def get_path(self, idx):
         return self._paths[idx]
+
+    def reconstruct(self, idx):
+        return self._vecs[int(idx)]
 
 
 class TestMatchResult:

@@ -24,18 +24,30 @@ class TestFullPipeline:
     """测试完整管道：截图 → 布局分析 → 匹配 → 弹窗模拟"""
 
     def test_layout_analyzer_on_mock_screenshot(self):
-        """截图 → 气泡检测 → 提取 → 判断是否为表情包"""
+        """帧差分：两张截图（一张有贴图一张没有）→ 检测到新贴图"""
         from engine.layout_analyzer import LayoutAnalyzer, Side
 
-        img = make_mock_wechat_screenshot()
-        analyzer = LayoutAnalyzer()
-        bubbles = analyzer.detect_bubbles(img, side_filter=Side.LEFT)
+        # 基准帧：空聊天区域
+        old = Image.new("RGB", (600, 400), color=(240, 240, 240))
+        draw = ImageDraw.Draw(old)
+        draw.rectangle([0, 340, 600, 400], fill=(255, 255, 255))
 
-        assert len(bubbles) >= 1, "应检测到至少一个左侧气泡"
-        bubble = bubbles[0]
+        # 新帧：在聊天区域左侧画一个色彩丰富的贴图（使用高对比度颜色）
+        new = old.copy()
+        ndraw = ImageDraw.Draw(new)
+        # 画一个色彩丰富的"贴图"区域（在ROI内：x∈[216,312], y∈[32,328]）
+        for x in range(230, 295):
+            for y in range(80, 195):
+                ndraw.point((x, y), fill=((x * 7) % 256, (y * 11) % 256, 200))
+
+        analyzer = LayoutAnalyzer()
+        bubbles = analyzer.diff_bubbles(old, new, side_filter=Side.LEFT)
+
+        assert len(bubbles) >= 1, f"帧差分应检测到至少一个新区域, got {len(bubbles)}"
+        bubble = bubbles[-1]
         assert bubble.side == Side.LEFT
 
-        bubble_img = analyzer.extract_bubble_image(img, bubble)
+        bubble_img = analyzer.extract_bubble_image(new, bubble)
         assert bubble_img.size[0] > 0 and bubble_img.size[1] > 0
 
         assert analyzer.is_sticker_like(bubble_img), "彩色区域应被判定为表情包"
@@ -53,12 +65,18 @@ class TestFullPipeline:
                 return np.random.randn(len(texts), 512).astype(np.float32)
 
         class FakeIndex:
-            size = 10
+            def __init__(self):
+                self.size = 10
+                raw = np.random.randn(10, 512).astype(np.float32)
+                norms = np.linalg.norm(raw, axis=1, keepdims=True) + 1e-8
+                self._vecs = (raw / norms).astype(np.float32)
             def search(self, q, k):
                 return (np.random.uniform(0.3, 0.9, k).astype(np.float32),
                         np.random.choice(10, k, replace=False))
             def get_path(self, i):
                 return f"/fake/{i}.png"
+            def reconstruct(self, i):
+                return self._vecs[int(i)]
 
         engine = MatchEngine(
             encoder=FakeEncoder(), index=FakeIndex(),

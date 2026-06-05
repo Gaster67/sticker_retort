@@ -1,15 +1,21 @@
+# -*- coding: utf-8 -*-
+"""SystemTray — Windows 系统托盘图标 + 右键菜单。
+
+左键点击托盘图标 = 触发识别，右键打开菜单。
+"""
+
 from PySide6.QtWidgets import QSystemTrayIcon, QMenu, QApplication
 from PySide6.QtGui import QIcon, QAction, QPixmap, QPainter, QColor
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, Signal, Qt
 
 
-def _make_default_icon(size=32):
-    """Generate a default tray icon: green circle with "怼" text"""
+def _make_default_icon(size: int = 32) -> QIcon:
+    """生成默认托盘图标：绿色圆形 + 白色 "怼" 字。"""
     pixmap = QPixmap(size, size)
     pixmap.fill(QColor(0, 0, 0, 0))
     painter = QPainter(pixmap)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-    painter.setBrush(QColor(7, 193, 96))  # WeChat green
+    painter.setBrush(QColor(7, 193, 96))
     painter.setPen(QColor(0, 0, 0, 0))
     painter.drawEllipse(2, 2, size - 4, size - 4)
     painter.setPen(QColor(255, 255, 255))
@@ -23,62 +29,55 @@ def _make_default_icon(size=32):
 
 
 class SystemTray(QObject):
-    toggle_monitor = Signal(bool)    # True=start, False=stop
-    toggle_mode = Signal(str)        # "manual" | "auto"
-    open_settings = Signal()
-    quit_app = Signal()
+    """系统托盘管理。"""
 
-    def __init__(self, app: QApplication, default_mode: str = "manual"):
+    trigger_recognize = Signal()  # 用户点击"识别当前表情包"
+    reset_baseline = Signal()     # 用户点击"重置基准"
+    open_settings = Signal()      # 用户点击"设置"
+    quit_app = Signal()           # 用户点击"退出"
+
+    def __init__(self, app: QApplication):
         super().__init__()
         self._app = app
-        self._mode = default_mode
-        self._monitoring = False
 
         self._tray = QSystemTrayIcon()
         self._tray.setIcon(_make_default_icon())
         self._tray.setToolTip("StickerRetort - 表情包自动回怼")
+        self._tray.activated.connect(self._on_tray_activated)
+
         self._build_menu()
         self._tray.show()
 
-    def _build_menu(self):
+    def _build_menu(self) -> None:
         menu = QMenu()
-        # ▶ 启动监控 / ⏸ 停止监控
-        self._toggle_action = QAction("▶ 启动监控")
-        self._toggle_action.triggered.connect(self._on_toggle_monitor)
-        menu.addAction(self._toggle_action)
+
+        recognize_action = QAction("🔍 识别当前表情包")
+        recognize_action.triggered.connect(lambda: self.trigger_recognize.emit())
+        menu.addAction(recognize_action)
+
+        reset_action = QAction("🔄 重置基准")
+        reset_action.triggered.connect(lambda: self.reset_baseline.emit())
+        menu.addAction(reset_action)
+
         menu.addSeparator()
-        # 模式切换
-        self._mode_action = QAction("当前模式：弹窗候选")
-        self._mode_action.triggered.connect(self._on_toggle_mode)
-        menu.addAction(self._mode_action)
-        menu.addSeparator()
-        # ⚙ 设置
+
         settings_action = QAction("⚙ 设置")
         settings_action.triggered.connect(lambda: self.open_settings.emit())
         menu.addAction(settings_action)
+
         menu.addSeparator()
-        # 退出
+
         quit_action = QAction("退出")
         quit_action.triggered.connect(lambda: self.quit_app.emit())
         menu.addAction(quit_action)
+
         self._tray.setContextMenu(menu)
 
-    def _on_toggle_monitor(self):
-        self._monitoring = not self._monitoring
-        if self._monitoring:
-            self._toggle_action.setText("⏸ 停止监控")
-        else:
-            self._toggle_action.setText("▶ 启动监控")
-        self.toggle_monitor.emit(self._monitoring)
+    def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason == QSystemTrayIcon.ActivationReason.Trigger:  # 左键
+            self.trigger_recognize.emit()
 
-    def _on_toggle_mode(self):
-        self._mode = "auto" if self._mode == "manual" else "manual"
-        self._mode_action.setText(f"当前模式：{'弹窗候选' if self._mode == 'manual' else '全自动'}")
-        self.toggle_mode.emit(self._mode)
-
-    def set_monitoring_status(self, monitoring: bool):
-        self._monitoring = monitoring
-        self._toggle_action.setText("⏸ 停止监控" if monitoring else "▶ 启动监控")
-
-    def show_message(self, title: str, message: str):
-        self._tray.showMessage(title, message, QSystemTrayIcon.MessageIcon.Information, 3000)
+    def show_message(self, title: str, message: str) -> None:
+        self._tray.showMessage(
+            title, message, QSystemTrayIcon.MessageIcon.Information, 3000
+        )

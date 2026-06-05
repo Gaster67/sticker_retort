@@ -22,7 +22,15 @@ venv/
 # OS
 .DS_Store
 Thumbs.db
+
+# Debug artifacts
+temp/*.png
+temp/*.jpg
+
+# Model cache
+scripts/model_cache/
+
+# Sticker source repos (track via index.faiss + paths.json instead)
 data/builtin_stickers/temp/
 data/builtin_stickers/chinese_bqb/
 data/builtin_stickers/ChineseBQB/
-data/builtin_stickers/temp/

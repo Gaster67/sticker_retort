@@ -49,7 +49,6 @@ class SettingsWindow(QDialog):
         self.setModal(True)
 
         # ---- Widgets (built in _build_*) ----
-        self._interval_spin: QSpinBox | None = None
         self._cooldown_spin: QDoubleSpinBox | None = None
         self._min_score_spin: QDoubleSpinBox | None = None
         self._topk_spin: QSpinBox | None = None
@@ -76,20 +75,16 @@ class SettingsWindow(QDialog):
         layout.setSpacing(12)
         layout.setContentsMargins(12, 12, 12, 12)
 
-        # -- 监控 --
-        mon_group = QGroupBox("监控")
-        mon_form = QFormLayout(mon_group)
-        self._interval_spin = QSpinBox()
-        self._interval_spin.setRange(200, 3000)
-        self._interval_spin.setSuffix(" ms")
-        mon_form.addRow("截图间隔", self._interval_spin)
+        # -- 通用 --
+        gen_group = QGroupBox("通用")
+        gen_form = QFormLayout(gen_group)
 
         self._cooldown_spin = QDoubleSpinBox()
         self._cooldown_spin.setRange(0.5, 30.0)
         self._cooldown_spin.setSingleStep(0.5)
         self._cooldown_spin.setSuffix(" s")
-        mon_form.addRow("冷却时间", self._cooldown_spin)
-        layout.addWidget(mon_group)
+        gen_form.addRow("冷却时间", self._cooldown_spin)
+        layout.addWidget(gen_group)
 
         # -- 匹配 --
         match_group = QGroupBox("匹配")
@@ -166,7 +161,6 @@ class SettingsWindow(QDialog):
 
     def _load_config(self) -> None:
         """Populate all widgets from the current ``config`` module values."""
-        self._interval_spin.setValue(config.MONITOR_INTERVAL_MS)
         self._cooldown_spin.setValue(config.COOLDOWN_SECONDS)
         self._min_score_spin.setValue(config.MATCH_MIN_SCORE)
         self._topk_spin.setValue(config.MATCH_TOP_K)
@@ -199,7 +193,6 @@ class SettingsWindow(QDialog):
 
     def _on_save(self) -> None:
         """Write widget values back to ``config`` and emit ``settings_changed``."""
-        config.MONITOR_INTERVAL_MS = self._interval_spin.value()
         config.COOLDOWN_SECONDS = self._cooldown_spin.value()
         config.MATCH_MIN_SCORE = self._min_score_spin.value()
         config.MATCH_TOP_K = self._topk_spin.value()

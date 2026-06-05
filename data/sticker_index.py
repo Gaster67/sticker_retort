@@ -54,6 +54,12 @@ class StickerIndex:
     def get_path(self, idx: int) -> str:
         return self._image_paths[idx]
 
+    def reconstruct(self, idx: int) -> np.ndarray:
+        """返回指定索引的原始向量（IndexFlatIP 支持）。"""
+        if self._index is None:
+            raise RuntimeError("Index not loaded")
+        return self._index.reconstruct(int(idx))
+
     def save(self) -> None:
         if self._index is None:
             return

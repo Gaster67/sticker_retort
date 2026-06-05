@@ -1,9 +1,14 @@
 # -*- coding: utf-8 -*-
-"""LayoutAnalyzer — 微信聊天气泡识别与区域提取。"""
+"""LayoutAnalyzer — 微信聊天窗口帧差分检测新表情包。
+
+针对新版 PC 微信：表情包/贴图没有气泡，直接浮在聊天背景上。
+本模块通过逐帧差分，在聊天区域的左半边检测新出现的中等尺寸图片区域。
+"""
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from collections import deque
+from dataclasses import dataclass
 from enum import Enum
 from typing import Optional
 
@@ -12,18 +17,18 @@ from PIL import Image
 
 
 class Side(Enum):
-    """气泡方向枚举。"""
+    """方向枚举。"""
     LEFT = "left"
     RIGHT = "right"
 
 
 @dataclass
 class Bubble:
-    """单个聊天气泡。
+    """检测到的内容区域。
 
     Attributes:
         bbox: (x1, y1, x2, y2) 边界框，约定 x2>x1, y2>y1。
-        side: 气泡方向 (LEFT / RIGHT)。
+        side: LEFT / RIGHT。
         is_sticker: 是否为图片/表情包（由 is_sticker_like 赋值）。
     """
     bbox: tuple[int, int, int, int]
@@ -32,28 +37,48 @@ class Bubble:
 
 
 class LayoutAnalyzer:
-    """微信聊天截图气泡检测器。
+    """基于帧差分的微信聊天新表情包检测器。
 
-    检测流程：
-        1. 逐行扫描内容像素 → 分组为连续行带
-        2. 对每个行带确定水平边界 → 剔除全宽元素（输入栏等）
-        3. 按中线（图像宽度 45 %）分类左/右侧
-        4. 垂直扩展至气泡实际边界
-        5. IoU 去重（保留面积较大的）
-        6. 按 Y 排序
-        7. 可选 side_filter 过滤
+    新版 PC 微信的贴图/表情包直接浮在聊天背景上，没有气泡包裹。
+    因此采用更简单鲁棒的策略：
+
+    1. 计算前后两帧的绝对像素差
+    2. 限定感兴趣区域 (ROI)：聊天面板左侧区域（对方消息区）
+    3. 找差值的连通分量
+    4. 按尺寸和位置过滤：太小=文字，太大=全屏变化，靠右=自己发的
+    5. 返回最新（最底部）的新区域
+
+    这个策略不依赖背景色检测，在任意主题/暗黑模式下都能工作。
     """
 
-    # 聊天背景色 (RGB)
-    BG_COLOR: np.ndarray = np.array([245, 245, 245])
-    # 内容像素判别阈值 (任一通道差值 > 此值即视为内容)
-    CONTENT_THRESHOLD: int = 15
-    # 左右分类中线比例 (图像宽度的 45%)
-    MIDLINE_RATIO: float = 0.45
-    # 宽度过滤比 — 超过此比例视为全宽元素（输入栏等）
-    MAX_WIDTH_RATIO: float = 0.80
-    # 边缘扩展像素 — 在检测到的内容边界外额外扩大的范围
-    EDGE_EXPAND: int = 5
+    # ── 可调参数 ─────────────────────────────────────────────────
+
+    # 帧差灰度阈值（0-255），超过此值视为"变化像素"
+    DIFF_THRESHOLD: int = 25
+
+    # 单帧检测：与背景色的色差阈值（低于帧差阈值，因为贴图边缘可能接近背景色）
+    CONTENT_THRESHOLD: int = 18
+
+    # 聊天区域 ROI（相对于整个窗口的比例）
+    # x_start: 聊天面板左边界（MIN_HEIGHT=100 已过滤头像，可放宽）
+    ROI_X_START: float = 0.30
+    # x_end: 聊天面板右边界（覆盖双方消息区，不含滚动条/输入区边距）
+    ROI_X_END: float = 0.85
+    # x_mid: 聊天面板内左右分界（< x_mid = 对方, >= x_mid = 自己）
+    ROI_X_MID: float = 0.52
+    # y_start: 聊天上边界（跳过标题栏）
+    ROI_Y_START: float = 0.08
+    # y_end: 聊天下边界（跳过输入区域）
+    ROI_Y_END: float = 0.82
+
+    # 连通分量尺寸过滤 (像素)
+    MIN_WIDTH: int = 60
+    MIN_HEIGHT: int = 100
+    MAX_WIDTH: int = 350
+    MAX_HEIGHT: int = 350
+
+    # 检测区最小像素宽度（窄窗口时自动扩展右边界，保证能容纳贴图）
+    MIN_ROI_WIDTH: int = 200
 
     # ── 公开方法 ─────────────────────────────────────────────────
 
@@ -62,63 +87,68 @@ class LayoutAnalyzer:
         screenshot: Image.Image,
         side_filter: Optional[Side] = None,
     ) -> list[Bubble]:
-        """检测截图中所有聊天气泡。
+        """单帧贴图检测：自动检测背景色，找与背景不同的贴图区域。
 
-        Args:
-            screenshot: 微信聊天截图 (PIL Image)。
-            side_filter: 可选，只返回指定方向的气泡。
-
-        Returns:
-            按 Y 排序的 Bubble 列表。
+        不依赖帧差分，适合手动"识别当前表情包"场景。
+        覆盖聊天区域左右两侧（对方+自己），MIN_HEIGHT=100 过滤头像。
         """
         img = np.array(screenshot.convert("RGB"))
         h, w = img.shape[:2]
+        if h < 100 or w < 100:
+            return []
 
-        # 1. 建立内容像素掩码
-        diff = np.abs(img.astype(np.int16) - self.BG_COLOR.astype(np.int16))
-        content_mask = np.max(diff, axis=2) > self.CONTENT_THRESHOLD
+        # 0. 自动检测背景色（取聊天区域中部的中位数色）
+        ry1, ry2 = int(h * 0.15), int(h * 0.85)
+        rx1, rx2 = int(w * 0.35), int(w * 0.50)
+        roi = img[ry1:ry2, rx1:rx2]
+        bg = np.median(roi.reshape(-1, 3), axis=0).astype(np.int16)
 
-        # 2. 找出有内容像素的行
-        content_rows = np.any(content_mask, axis=1)
+        # 1. 内容掩码：与背景色差异大的像素
+        diff = np.abs(img.astype(np.int16) - bg)
+        content = np.max(diff, axis=2) > self.CONTENT_THRESHOLD
 
-        # 3. 分组为连续行带
-        bands = self._group_content_bands(content_rows, h)
+        # 2. ROI 过滤：聊天区域左右两侧，保证最小宽度
+        x_start = int(w * self.ROI_X_START)
+        x_end = int(w * self.ROI_X_END)
+        if x_end - x_start < self.MIN_ROI_WIDTH:
+            x_end = min(w, x_start + self.MIN_ROI_WIDTH)
+        y_start = int(h * self.ROI_Y_START)
+        y_end = int(h * self.ROI_Y_END)
 
-        midline = w * self.MIDLINE_RATIO
+        roi_mask = np.zeros((h, w), dtype=bool)
+        roi_mask[y_start:y_end, x_start:x_end] = True
+        content = content & roi_mask
+
+        # 3. 连通分量
+        roi_h, roi_w = y_end - y_start, x_end - x_start
+        regions = self._find_connected_regions(content, h, w)
+
+        # 4. 过滤尺寸
         bubbles: list[Bubble] = []
-
-        for y1, y2 in bands:
-            # 4. 在水平方向上将每行带拆分为独立的列簇
-            band_mask = content_mask[y1 : y2 + 1]
-            col_has_content = np.any(band_mask, axis=0)
-
-            # 分组连续列，形成独立的水平区域
-            col_clusters = self._group_col_clusters(col_has_content)
-            if not col_clusters:
+        for (ry1, rx1, ry2, rx2) in regions:
+            rw = rx2 - rx1
+            rh = ry2 - ry1
+            if rw < self.MIN_WIDTH or rh < self.MIN_HEIGHT:
+                continue
+            if rw > self.MAX_WIDTH or rh > self.MAX_HEIGHT:
+                continue
+            aspect = rw / max(rh, 1)
+            if aspect < 0.3 or aspect > 3.0:
                 continue
 
-            for x1, x2 in col_clusters:
-                # 5. 剔除全宽元素（输入栏、系统提示等）
-                if (x2 - x1) > w * self.MAX_WIDTH_RATIO:
-                    continue
+            # 膨胀 2px
+            bx1 = max(0, rx1 - 2)
+            by1 = max(0, ry1 - 2)
+            bx2 = min(w, rx2 + 2)
+            by2 = min(h, ry2 + 2)
 
-                # 6. 向外扩展以囊括完整气泡边界
-                by1 = self._find_bubble_top(img, x1, x2, y1)
-                by2 = self._find_bubble_bottom(img, x1, x2, y2)
+            side = Side.LEFT if ((bx1 + bx2) / 2) < w * self.ROI_X_MID else Side.RIGHT
+            bubbles.append(Bubble(bbox=(bx1, by1, bx2, by2), side=side))
 
-                # 7. 左右分类
-                center_x = (x1 + x2) / 2.0
-                side = Side.LEFT if center_x < midline else Side.RIGHT
-
-                bubbles.append(Bubble(bbox=(x1, by1, x2, by2), side=side))
-
-        # 8. IoU 去重（保留面积较大的）
+        # 5. IoU 去重 + 排序
         bubbles = self._deduplicate_overlapping(bubbles)
-
-        # 9. 按 Y 排序
         bubbles.sort(key=lambda b: b.bbox[1])
 
-        # 10. side_filter
         if side_filter is not None:
             bubbles = [b for b in bubbles if b.side == side_filter]
 
@@ -130,180 +160,213 @@ class LayoutAnalyzer:
         new_screenshot: Image.Image,
         side_filter: Side = Side.LEFT,
     ) -> list[Bubble]:
-        """比较两帧截图，返回 **新增** 的气泡（默认只关注左侧）。
+        """比较前后两帧截图，返回对方侧新增的图片区域。
 
         Args:
-            old_screenshot: 旧帧截图。
-            new_screenshot: 新帧截图。
-            side_filter: 只考虑此方向的气泡。
+            old_screenshot: 上一帧截图。
+            new_screenshot: 当前帧截图。
+            side_filter: 只关注 LEFT（对方）或 RIGHT（自己）。
 
         Returns:
-            新出现（在旧帧中没有显著重叠）的气泡列表。
+            新增区域的 Bubble 列表，按 Y 坐标从上到下排序。
         """
-        old_bubbles = self.detect_bubbles(old_screenshot, side_filter=side_filter)
-        new_bubbles = self.detect_bubbles(new_screenshot, side_filter=side_filter)
+        old_gray = np.array(old_screenshot.convert("L")).astype(np.float32)
+        new_gray = np.array(new_screenshot.convert("L")).astype(np.float32)
+        h, w = old_gray.shape
 
-        result: list[Bubble] = []
-        for nb in new_bubbles:
-            if not any(
-                self._overlap(nb.bbox, ob.bbox) > 0.5 for ob in old_bubbles
-            ):
-                result.append(nb)
-        return result
+        if old_gray.shape != new_gray.shape:
+            return []
+
+        # 1. 帧差分
+        diff = np.abs(new_gray - old_gray)
+        changed = diff > self.DIFF_THRESHOLD
+
+        # 2. ROI：聊天面板左侧（对方消息区域）
+        x_start = int(w * self.ROI_X_START)
+        x_mid = int(w * self.ROI_X_MID)
+        y_start = int(h * self.ROI_Y_START)
+        y_end = int(h * self.ROI_Y_END)
+
+        # 根据 side_filter 限制水平范围
+        if side_filter == Side.LEFT:
+            x_end = x_mid
+        else:
+            x_start = x_mid
+            x_end = w
+
+        # 裁剪 ROI
+        roi = changed[y_start:y_end, x_start:x_end]
+        roi_h, roi_w = roi.shape
+
+        # 3. 找连通分量
+        regions = self._find_connected_regions(roi, roi_h, roi_w)
+
+        # 4. 过滤尺寸，转换回全局坐标
+        bubbles: list[Bubble] = []
+        for (ry1, rx1, ry2, rx2) in regions:
+            rw = rx2 - rx1
+            rh = ry2 - ry1
+            if rw < self.MIN_WIDTH or rh < self.MIN_HEIGHT:
+                continue  # 太小（文字/光标）
+            if rw > self.MAX_WIDTH or rh > self.MAX_HEIGHT:
+                continue  # 太大（窗口变化/滚动）
+
+            gx1 = rx1 + x_start
+            gy1 = ry1 + y_start
+            gx2 = rx2 + x_start
+            gy2 = ry2 + y_start
+
+            # 轻微膨胀确保完整（2px 而不是 4px，避免漏到侧边栏）
+            pad = 2
+            gx1 = max(0, gx1 - pad)
+            gy1 = max(0, gy1 - pad)
+            gx2 = min(w, gx2 + pad)
+            gy2 = min(h, gy2 + pad)
+
+            bubbles.append(Bubble(
+                bbox=(gx1, gy1, gx2, gy2),
+                side=side_filter if side_filter else Side.LEFT,
+            ))
+
+        # 5. IoU 去重
+        bubbles = self._deduplicate_overlapping(bubbles)
+
+        # 6. 按 Y 排序（新的在最下面）
+        bubbles.sort(key=lambda b: b.bbox[1])
+
+        return bubbles
 
     def extract_bubble_image(
         self, screenshot: Image.Image, bubble: Bubble
     ) -> Image.Image:
-        """从截图中裁剪出指定气泡区域。"""
+        """从截图中裁剪出指定气泡/贴图区域。"""
         return screenshot.crop(bubble.bbox)
 
-    def is_sticker_like(self, bubble_image: Image.Image) -> bool:
-        """启发式判断气泡内是否为图片/表情包。
+    def is_sticker_like(self, image: Image.Image) -> bool:
+        """判断裁剪区域是否为贴图/表情包（而非文字消息）。
 
-        同时满足以下条件则认为是贴图：
-          - 色彩方差 (std) > 30
-          - 纹理方差 (Laplacian 响应方差) > 40
+        贴图特征：色彩丰富（方差大）、纹理复杂（Laplacian 方差大）。
+        文字消息反之：大面积白色/绿色纯色、纹理简单。
         """
-        img = np.array(bubble_image.convert("RGB"))
+        img = np.array(image.convert("RGB"))
         if img.size == 0:
             return False
 
-        # 色彩方差：所有像素值（展平后）的标准差
+        h, w = img.shape[:2]
+        if h < 40 or w < 40:
+            return False
+
         color_variance = float(np.std(img))
-
-        # 纹理方差：灰度 Laplacian 方差
         gray = np.mean(img, axis=2).astype(np.float64)
-        texture_variance = self._texture_variance(gray)
+        texture_var = self._texture_variance(gray)
 
-        return color_variance > 30.0 and texture_variance > 40.0
+        # 贴图通常接近方形，文字气泡是扁的或细长的
+        aspect = w / max(h, 1)
+        if aspect < 0.4 or aspect > 2.5:
+            return False
 
-    # ── 私有辅助方法 ──────────────────────────────────────────────
+        # 贴图 vs 文字：贴图色彩+纹理都较高
+        result = (color_variance > 15.0 and texture_var > 30.0)
+        # 调试：打印前 10 次判定
+        if not hasattr(self, '_debug_count'):
+            self._debug_count = 0
+        if self._debug_count < 10:
+            self._debug_count += 1
+            print(f"[贴图判定] 色差={color_variance:.1f} 纹理={texture_var:.1f} 宽高比={aspect:.1f} → {'✓贴图' if result else '✗非贴图'}")
+        return result
 
-    @staticmethod
-    def _group_content_bands(
-        content_rows: np.ndarray, height: int
-    ) -> list[tuple[int, int]]:
-        """将 content_rows boolean 数组中的连续 True 行分组为 (y1, y2) 列表。"""
-        bands: list[tuple[int, int]] = []
-        in_band = False
-        start = 0
-        for y in range(height):
-            if content_rows[y] and not in_band:
-                start = y
-                in_band = True
-            elif not content_rows[y] and in_band:
-                bands.append((start, y - 1))
-                in_band = False
-        if in_band:
-            bands.append((start, height - 1))
-        return bands
+    # ── 连通分量检测 ────────────────────────────────────────────
 
     @staticmethod
-    def _group_col_clusters(
-        col_mask: np.ndarray,
-    ) -> list[tuple[int, int]]:
-        """将列掩码中的连续 True 列分组为 (x1, x2) 列表。
+    def _find_connected_regions(
+        mask: np.ndarray, h: int, w: int
+    ) -> list[tuple[int, int, int, int]]:
+        """在二值掩码中查找连通分量（BFS），返回 (y1, x1, y2, x2) 列表。"""
+        visited = np.zeros((h, w), dtype=bool)
+        regions: list[tuple[int, int, int, int]] = []
 
-        用于在同一行带内分离左右两侧的气泡。
-        """
-        clusters: list[tuple[int, int]] = []
-        in_cluster = False
-        start = 0
-        for x in range(len(col_mask)):
-            if col_mask[x] and not in_cluster:
-                start = x
-                in_cluster = True
-            elif not col_mask[x] and in_cluster:
-                clusters.append((start, x - 1))
-                in_cluster = False
-        if in_cluster:
-            clusters.append((start, len(col_mask) - 1))
-        return clusters
+        # 采样扫描加速：间隔采样找到变化区域
+        sample_step = 3
+        for y in range(0, h, sample_step):
+            for x in range(0, w, sample_step):
+                if mask[y, x] and not visited[y, x]:
+                    # BFS 扩展
+                    q = deque([(y, x)])
+                    visited[y, x] = True
+                    min_y, max_y = y, y
+                    min_x, max_x = x, x
 
-    def _find_bubble_top(
-        self, img: np.ndarray, x1: int, x2: int, y: int
-    ) -> int:
-        """从当前行 y 向上扫描，找到气泡上边界。"""
-        while y > 0:
-            row = img[y - 1, x1 : x2 + 1]
-            diff = np.max(
-                np.abs(row.astype(np.int16) - self.BG_COLOR.astype(np.int16)),
-                axis=1,
-            )
-            if np.any(diff > self.CONTENT_THRESHOLD):
-                y -= 1
-            else:
-                break
-        # 再向上额外扩展一点以包含可能的边框
-        y = max(0, y - self.EDGE_EXPAND)
-        return y
+                    while q:
+                        cy, cx = q.popleft()
+                        min_y = min(min_y, cy)
+                        max_y = max(max_y, cy)
+                        min_x = min(min_x, cx)
+                        max_x = max(max_x, cx)
 
-    def _find_bubble_bottom(
-        self, img: np.ndarray, x1: int, x2: int, y: int
-    ) -> int:
-        """从当前行 y 向下扫描，找到气泡下边界。"""
-        h = img.shape[0]
-        while y < h - 1:
-            row = img[y + 1, x1 : x2 + 1]
-            diff = np.max(
-                np.abs(row.astype(np.int16) - self.BG_COLOR.astype(np.int16)),
-                axis=1,
-            )
-            if np.any(diff > self.CONTENT_THRESHOLD):
-                y += 1
-            else:
-                break
-        # 再向下额外扩展一点以包含可能的边框
-        y = min(h - 1, y + self.EDGE_EXPAND)
-        return y
+                        # 8-邻域
+                        for dy in (-1, 0, 1):
+                            ny = cy + dy
+                            if ny < 0 or ny >= h:
+                                continue
+                            for dx in (-1, 0, 1):
+                                if dy == 0 and dx == 0:
+                                    continue
+                                nx = cx + dx
+                                if nx < 0 or nx >= w:
+                                    continue
+                                if mask[ny, nx] and not visited[ny, nx]:
+                                    visited[ny, nx] = True
+                                    q.append((ny, nx))
 
-    def _area(self, bbox: tuple[int, int, int, int]) -> float:
-        """计算边界框面积。"""
+                    regions.append((min_y, min_x, max_y, max_x))
+
+        return regions
+
+    # ── 去重 ──────────────────────────────────────────────────────
+
+    @staticmethod
+    def _area(bbox: tuple[int, int, int, int]) -> float:
         return float((bbox[2] - bbox[0]) * (bbox[3] - bbox[1]))
 
+    @staticmethod
     def _overlap(
-        self,
         bbox1: tuple[int, int, int, int],
         bbox2: tuple[int, int, int, int],
     ) -> float:
-        """计算两个边界框的 IoU (Intersection over Union)。"""
+        """计算两个边界框的 IoU。"""
         x1 = max(bbox1[0], bbox2[0])
         y1 = max(bbox1[1], bbox2[1])
         x2 = min(bbox1[2], bbox2[2])
         y2 = min(bbox1[3], bbox2[3])
-
         if x2 <= x1 or y2 <= y1:
             return 0.0
+        inter = (x2 - x1) * (y2 - y1)
+        a1 = LayoutAnalyzer._area(bbox1)
+        a2 = LayoutAnalyzer._area(bbox2)
+        union = a1 + a2 - inter
+        return inter / union if union > 0 else 0.0
 
-        intersection = (x2 - x1) * (y2 - y1)
-        area1 = self._area(bbox1)
-        area2 = self._area(bbox2)
-        union = area1 + area2 - intersection
-        return intersection / union if union > 0 else 0.0
-
+    @classmethod
     def _deduplicate_overlapping(
-        self, bubbles: list[Bubble], iou_threshold: float = 0.5
+        cls, bubbles: list[Bubble], iou_threshold: float = 0.5
     ) -> list[Bubble]:
-        """去除显著重叠的气泡，保留面积较大的。"""
+        """去除重叠的气泡，保留面积大的。"""
         if not bubbles:
             return []
-
-        sorted_bubbles = sorted(
-            bubbles, key=lambda b: self._area(b.bbox), reverse=True
-        )
+        sorted_bubbles = sorted(bubbles, key=lambda b: cls._area(b.bbox), reverse=True)
         kept: list[Bubble] = []
         for b in sorted_bubbles:
-            if not any(
-                self._overlap(b.bbox, k.bbox) > iou_threshold for k in kept
-            ):
+            if not any(cls._overlap(b.bbox, k.bbox) > iou_threshold for k in kept):
                 kept.append(b)
         return kept
 
-    def _texture_variance(self, gray: np.ndarray) -> float:
-        """计算灰度图的纹理方差（Laplacian 响应方差）。"""
+    # ── 纹理检测 ─────────────────────────────────────────────────
+
+    @staticmethod
+    def _texture_variance(gray: np.ndarray) -> float:
+        """灰度 Laplacian 方差，衡量纹理复杂度。"""
         if gray.shape[0] < 3 or gray.shape[1] < 3:
             return 0.0
-        # 离散拉普拉斯: L(x,y) = I(x-1,y)+I(x+1,y)+I(x,y-1)+I(x,y+1) - 4*I(x,y)
         lap = (
             gray[2:, 1:-1]
             + gray[:-2, 1:-1]
