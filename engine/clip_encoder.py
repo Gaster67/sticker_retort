@@ -15,6 +15,9 @@ class CLIPEncoder:
     def __init__(self, model_name: str = "ViT-B/32", pretrained: str | None = None):
         if pretrained is None:
             pretrained = "laion2b_s34b_b79k"
+        # 内置模型的权重和分词器使用同一个 OpenCLIP 配置名。
+        if ":" not in model_name:
+            model_name = model_name.replace("/", "-")
         self._model_name = model_name
         self._model, _, self._preprocess = self._load_model(model_name, pretrained)
         self._tokenizer = self._load_tokenizer(model_name)

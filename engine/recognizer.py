@@ -1,15 +1,5 @@
 # -*- coding: utf-8 -*-
-"""StickerRecognizer — 基准帧差分法手动识别器。
-
-通过保存基准截图，每次调用 recognize() 时与基准差分，
-返回微信聊天窗口中所有新出现的贴图区域。
-
-用法:
-    recognizer = StickerRecognizer(layout_analyzer, sender)
-    images = recognizer.recognize()  # 首次调用设置基准，返回 []
-    images = recognizer.recognize()  # 后续返回新贴图列表
-    recognizer.reset_baseline()      # 清除基准，重新开始
-"""
+"""截取当前微信窗口，识别单帧中左右两侧可见的表情。"""
 
 from __future__ import annotations
 
@@ -23,11 +13,7 @@ from engine.sender import SendController
 
 
 class StickerRecognizer:
-    """基于基准帧差分的同步单次贴图识别器。
-
-    不依赖线程或状态机，由 UI 层主动调用 recognize()。
-    每次识别后自动更新基准，因此同一批贴图不会被重复检测。
-    """
+    """由调用方调度的同步单次表情识别器。"""
 
     def __init__(self, layout_analyzer: LayoutAnalyzer, sender: SendController):
         self._layout_analyzer = layout_analyzer
@@ -36,7 +22,7 @@ class StickerRecognizer:
 
     # ── 公开 API ──────────────────────────────────────────────────
 
-    def recognize(self, debug: bool = True) -> list[Image.Image]:
+    def recognize(self, debug: bool = False, *, hwnd: int | None = None) -> list[Image.Image]:
         """截取微信窗口，检测所有当前可见的贴图。
 
         Returns:
@@ -45,9 +31,11 @@ class StickerRecognizer:
             - 微信窗口未找到
             - 未检测到贴图
         """
-        screenshot = self._capture()
-        if screenshot is None:
+        if hwnd is None:
+            hwnd = self._sender.find_window()
+        if hwnd is None:
             return []
+        screenshot = self._capture(hwnd)
 
         # 调试：保存截图供排查
         if debug:
@@ -76,12 +64,7 @@ class StickerRecognizer:
         seen_hashes: set[int] = set()
 
         for region in regions:
-            try:
-                cropped = self._layout_analyzer.extract_bubble_image(
-                    screenshot, region
-                )
-            except Exception:
-                continue
+            cropped = self._layout_analyzer.extract_bubble_image(screenshot, region)
             if not self._layout_analyzer.is_sticker_like(cropped):
                 continue
 
@@ -105,16 +88,10 @@ class StickerRecognizer:
 
     # ── 内部 ──────────────────────────────────────────────────────
 
-    def _capture(self) -> Image.Image | None:
-        """截取微信窗口，失败返回 None。"""
-        hwnd = self._sender.find_window()
-        if hwnd is None:
-            return None
-        try:
-            rect = win32gui.GetWindowRect(hwnd)
-            w, h = rect[2] - rect[0], rect[3] - rect[1]
-            if w < 200 or h < 200:
-                return None
-            return ImageGrab.grab(bbox=rect)
-        except Exception:
-            return None
+    def _capture(self, hwnd: int) -> Image.Image:
+        if win32gui.IsIconic(hwnd):
+            raise RuntimeError("微信窗口已最小化，请打开聊天窗口后重试")
+        rect = win32gui.GetWindowRect(hwnd)
+        if rect[2] - rect[0] < 200 or rect[3] - rect[1] < 200:
+            raise RuntimeError("微信窗口尺寸过小，请放大窗口后重试")
+        return ImageGrab.grab(bbox=rect, all_screens=True)

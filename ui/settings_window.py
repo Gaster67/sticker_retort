@@ -1,20 +1,16 @@
-"""SettingsWindow — 配置界面
-
-提供图形化编辑 ``config.py`` 中所有用户可调参数的能力，
-包括监控间隔、冷却时间、匹配阈值、悬浮窗超时和贴图目录。
-
-- 载入/保存直读 config 模块属性
-- 保存时发射 ``settings_changed`` 信号
-"""
+"""编辑表情目录、匹配阈值、冷却时间和候选面板设置。"""
 
 from __future__ import annotations
+
+from pathlib import Path
 
 from PySide6.QtWidgets import (
     QDialog,
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
-    QLabel,
+    QListWidget,
+    QMessageBox,
     QPushButton,
     QScrollArea,
     QSpinBox,
@@ -23,9 +19,9 @@ from PySide6.QtWidgets import (
     QWidget,
     QFileDialog,
 )
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QSettings, Signal
 
-import config
+from config import UserSettings
 
 
 # ---------------------------------------------------------------------------
@@ -33,28 +29,20 @@ import config
 # ---------------------------------------------------------------------------
 
 class SettingsWindow(QDialog):
-    """Modal settings dialog.
-
-    Signals
-    -------
-    settings_changed() : emitted after all values are written back to config.
-    """
+    """只有保存成功后才应用对话框中的设置。"""
 
     settings_changed = Signal()
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, store=None):
         super().__init__(parent)
+        self._store = store if store is not None else QSettings(
+            QSettings.Format.IniFormat, QSettings.Scope.UserScope, "StickerRetort", "StickerRetort"
+        )
+        self.values = UserSettings.load(self._store)
+        self._dirs = list(self.values.sticker_dirs)
         self.setWindowTitle("StickerRetort 设置")
         self.setFixedSize(400, 500)
         self.setModal(True)
-
-        # ---- Widgets (built in _build_*) ----
-        self._cooldown_spin: QDoubleSpinBox | None = None
-        self._min_score_spin: QDoubleSpinBox | None = None
-        self._topk_spin: QSpinBox | None = None
-        self._timeout_spin: QDoubleSpinBox | None = None
-        self._dir_list: QWidget | None = None
-        self._dir_layout: QVBoxLayout | None = None
 
         self._build_ui()
         self._load_config()
@@ -64,7 +52,6 @@ class SettingsWindow(QDialog):
     # ------------------------------------------------------------------
 
     def _build_ui(self) -> None:
-        """Build the complete dialog layout."""
         # Scroll area so everything fits inside 400×500
         scroll = QScrollArea(self)
         scroll.setWidgetResizable(True)
@@ -111,21 +98,21 @@ class SettingsWindow(QDialog):
         layout.addWidget(popup_group)
 
         # -- 贴图目录 --
-        dir_group = QGroupBox("贴图目录")
+        dir_group = QGroupBox("自定义表情目录")
         dir_outer = QVBoxLayout(dir_group)
 
         dir_top_bar = QHBoxLayout()
-        add_btn = QPushButton("+")
-        add_btn.setFixedSize(28, 28)
-        add_btn.setToolTip("添加贴图目录")
+        add_btn = QPushButton("添加目录")
         add_btn.clicked.connect(self._on_add_dir)
         dir_top_bar.addWidget(add_btn)
+        remove_btn = QPushButton("移除所选")
+        remove_btn.clicked.connect(self._on_remove_dir)
+        dir_top_bar.addWidget(remove_btn)
         dir_top_bar.addStretch()
         dir_outer.addLayout(dir_top_bar)
 
-        self._dir_layout = QVBoxLayout()
-        self._dir_layout.setSpacing(2)
-        dir_outer.addLayout(self._dir_layout)
+        self._dir_list = QListWidget()
+        dir_outer.addWidget(self._dir_list)
 
         layout.addWidget(dir_group)
         layout.addStretch()
@@ -160,43 +147,39 @@ class SettingsWindow(QDialog):
     # ------------------------------------------------------------------
 
     def _load_config(self) -> None:
-        """Populate all widgets from the current ``config`` module values."""
-        self._cooldown_spin.setValue(config.COOLDOWN_SECONDS)
-        self._min_score_spin.setValue(config.MATCH_MIN_SCORE)
-        self._topk_spin.setValue(config.MATCH_TOP_K)
-        self._timeout_spin.setValue(config.POPUP_TIMEOUT_SEC)
-        self._rebuild_dir_list()
-
-    def _rebuild_dir_list(self) -> None:
-        """Clear and re-populate the directory list from ``config.STICKER_DIRS``."""
-        # Clear existing labels
-        while self._dir_layout.count():
-            item = self._dir_layout.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
-
-        for d in config.STICKER_DIRS:
-            label = QLabel(str(d))
-            label.setWordWrap(True)
-            label.setStyleSheet("color: #ccc; font-size: 12px; padding: 2px 4px;")
-            self._dir_layout.addWidget(label)
+        self._cooldown_spin.setValue(self.values.cooldown)
+        self._min_score_spin.setValue(self.values.min_score)
+        self._topk_spin.setValue(self.values.top_k)
+        self._timeout_spin.setValue(self.values.popup_timeout)
+        self._dir_list.addItems([str(path) for path in self._dirs])
 
     def _on_add_dir(self) -> None:
-        """Open a directory chooser and append the selected path."""
         chosen = QFileDialog.getExistingDirectory(self, "选择贴图目录")
         if chosen:
-            from pathlib import Path
-            p = Path(chosen)
-            if p not in config.STICKER_DIRS:
-                config.STICKER_DIRS.append(p)
-                self._rebuild_dir_list()
+            path = Path(chosen)
+            if path not in self._dirs:
+                self._dirs.append(path)
+                self._dir_list.addItem(str(path))
+
+    def _on_remove_dir(self) -> None:
+        row = self._dir_list.currentRow()
+        if row >= 0:
+            self._dirs.pop(row)
+            self._dir_list.takeItem(row)
 
     def _on_save(self) -> None:
-        """Write widget values back to ``config`` and emit ``settings_changed``."""
-        config.COOLDOWN_SECONDS = self._cooldown_spin.value()
-        config.MATCH_MIN_SCORE = self._min_score_spin.value()
-        config.MATCH_TOP_K = self._topk_spin.value()
-        config.POPUP_TIMEOUT_SEC = self._timeout_spin.value()
-        # STICKER_DIRS already updated live via _on_add_dir
+        values = UserSettings(
+            cooldown=self._cooldown_spin.value(),
+            min_score=self._min_score_spin.value(),
+            top_k=self._topk_spin.value(),
+            popup_timeout=self._timeout_spin.value(),
+            sticker_dirs=tuple(self._dirs),
+        )
+        try:
+            values.save(self._store)
+        except OSError as error:
+            QMessageBox.warning(self, "保存失败", str(error))
+            return
+        self.values = values
         self.settings_changed.emit()
         self.accept()

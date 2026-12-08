@@ -1,71 +1,54 @@
-"""首次运行或手动触发的索引构建脚本
+"""收集、编码表情图片，或手动构建索引。
 用法: python -m data.build_builtin_index
 """
-import sys
+import argparse
 from pathlib import Path
 import numpy as np
 from PIL import Image
-
-sys.path.insert(0, str(Path(__file__).parent.parent))
 
 import config
 from engine.clip_encoder import CLIPEncoder
 from data.sticker_index import StickerIndex
 
 
-def collect_stickers(dirs: list) -> list[Path]:
+def collect_stickers(dirs) -> list[Path]:
     """收集所有表情包文件路径"""
     paths = []
     for d in dirs:
         directory = Path(d)
-        if not directory.exists():
-            print(f"目录不存在，跳过: {d}")
-            continue
-        for ext in ("*.png", "*.jpg", "*.jpeg", "*.gif", "*.webp", "*.bmp"):
-            paths.extend(directory.rglob(ext))
-            paths.extend(directory.rglob(ext.upper()))
+        if not directory.is_dir():
+            raise FileNotFoundError(f"表情目录不存在：{directory.name}")
+        paths.extend(path.resolve() for path in directory.rglob("*")
+                     if path.suffix.lower() in {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
+                     and path.is_file())
     return sorted(set(paths))
 
 
-def build_index(sticker_dirs=None):
-    if sticker_dirs is None:
-        sticker_dirs = config.STICKER_DIRS
-
-    paths = collect_stickers(sticker_dirs)
-    if not paths:
-        print("❌ 未找到任何表情包文件！")
-        return
-
-    print(f"找到 {len(paths)} 张图片，加载 CLIP 模型...")
-    encoder = CLIPEncoder(model_name=config.CLIP_MODEL)
-    index = StickerIndex(index_dir=config.DATA_DIR, dimension=encoder.dim)
-
-    embeddings = []
-    valid_paths = []
-    failed = 0
-
-    for i, p in enumerate(paths):
+def encode_stickers(encoder, paths):
+    """逐张编码，解码失败时指出需要修复的图片。"""
+    for path in paths:
         try:
-            img = Image.open(p).convert("RGB")
-            emb = encoder.encode_image(img)
-            embeddings.append(emb)
-            valid_paths.append(p)
-        except Exception as e:
-            failed += 1
-            print(f"  跳过 {p.name}: {e}")
-        if (i + 1) % 100 == 0:
-            print(f"  进度: {i + 1}/{len(paths)}")
+            with Image.open(path) as source:
+                image = source.convert("RGB")
+        except OSError as error:
+            raise ValueError(f"无法打开表情图片：{path.name}") from error
+        yield encoder.encode_image(image)
 
-    if not valid_paths:
-        print("❌ 所有图片处理失败！")
-        return
 
-    embeddings = np.stack(embeddings)
-    print(f"构建索引: {len(valid_paths)} 张 ({failed} 张跳过)")
-    index.build(valid_paths, embeddings)
+def build_index(sticker_dirs=None, output_dir=config.DATA_DIR):
+    paths = collect_stickers(config.STICKER_DIRS if sticker_dirs is None else sticker_dirs)
+    if not paths:
+        raise ValueError("未找到任何表情图片")
+
+    print(f"找到 {len(paths)} 张图片，正在加载 CLIP 模型并建立索引")
+    encoder = CLIPEncoder(model_name=config.CLIP_MODEL)
+    index = StickerIndex(index_dir=output_dir, dimension=encoder.dim)
+    index.build(paths, np.stack(list(encode_stickers(encoder, paths))))
     index.save()
-    print(f"✅ 索引已保存到 {config.INDEX_PATH}")
+    print(f"索引已保存到 {output_dir}，共 {index.size} 张图片")
 
 
 if __name__ == "__main__":
-    build_index()
+    parser = argparse.ArgumentParser(description="构建表情索引")
+    parser.add_argument("--output", type=Path, default=config.DATA_DIR, help="索引输出目录")
+    build_index(output_dir=parser.parse_args().output)

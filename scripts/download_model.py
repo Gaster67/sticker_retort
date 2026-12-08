@@ -49,7 +49,7 @@ def main():
         os.environ["HF_ENDPOINT"] = MIRROR_URL
         print(f"📡 使用镜像: {MIRROR_URL}")
 
-    print("📦 正在加载 CLIP ViT-B/32 模型（首次需下载 ~350MB）...")
+    print("📦 正在加载 CLIP ViT-B/32 模型（首次需下载约 605 MB）...")
     print("   请耐心等待，下载进度在下方显示...\n")
 
     from engine.clip_encoder import CLIPEncoder

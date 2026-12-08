@@ -14,13 +14,12 @@ import io
 import time
 from enum import Enum, auto
 from pathlib import Path
-from typing import Callable
-
 import pyautogui
 import win32clipboard
 import win32con
 import win32gui
 from PIL import Image
+from pywintypes import error as Win32Error
 
 # ---------------------------------------------------------------------------
 # 发送结果枚举
@@ -34,6 +33,10 @@ class SendResult(Enum):
     WINDOW_NOT_FOUND = auto()
     CLIPBOARD_FAILED = auto()
     MAX_RETRIES_EXCEEDED = auto()
+    WINDOW_NOT_READY = auto()
+    FOCUS_LOST_AFTER_PASTE = auto()
+    IMAGE_FAILED = auto()
+    INPUT_FAILED = auto()
 
     @property
     def is_success(self) -> bool:
@@ -111,25 +114,29 @@ class SendController:
                 img_rgb.save(buf, format="BMP")
                 bmp_data = buf.getvalue()
 
-        win32clipboard.OpenClipboard()
+        # EmptyClipboard 需要把所有权交给一个有效窗口，才能设置新内容。
+        owner = win32gui.CreateWindow("Static", "", 0, 0, 0, 0, 0, win32con.HWND_MESSAGE, 0, 0, None)
         try:
-            win32clipboard.EmptyClipboard()
-            # BMP 文件头偏移 14 字节得到 DIB 数据
-            # CF_DIB 要求是 BITMAPINFO + 像素数据, 不含文件头
-            dib_data = bmp_data[14:]
-            win32clipboard.SetClipboardData(win32clipboard.CF_DIB, dib_data)
+            win32clipboard.OpenClipboard(owner)
+            try:
+                win32clipboard.EmptyClipboard()
+                # CF_DIB 需要去掉 BMP 的 14 字节文件头。
+                win32clipboard.SetClipboardData(win32con.CF_DIB, bmp_data[14:])
+            finally:
+                win32clipboard.CloseClipboard()
         finally:
-            win32clipboard.CloseClipboard()
+            win32gui.DestroyWindow(owner)
 
     # ------------------------------------------------------------------
     # 发送流程
     # ------------------------------------------------------------------
 
-    def send_image(self, image_path: Path) -> SendResult:
+    def send_image(self, image_path: Path, *, hwnd: int | None = None) -> SendResult:
         """发送一张表情包到微信窗口
 
         Args:
             image_path: 要发送的图片路径
+            hwnd: 检测时使用的窗口句柄。未提供时按标题查找。
 
         Returns:
             SendResult 表示发送结果
@@ -142,28 +149,43 @@ class SendController:
             5. 剪贴板操作失败时按指数退避重试 (0.5s * attempt)
         """
         # 1. 查找窗口
-        hwnd = self.find_window()
         if hwnd is None:
+            hwnd = self.find_window()
+        if hwnd is None or not win32gui.IsWindow(hwnd):
             return self._record(SendResult.WINDOW_NOT_FOUND)
 
         # 2. 激活窗口
-        win32gui.SetForegroundWindow(hwnd)
+        try:
+            win32gui.SetForegroundWindow(hwnd)
+        except Win32Error:
+            return self._record(SendResult.WINDOW_NOT_READY)
         time.sleep(0.1)  # 等待窗口激活
+        if win32gui.GetForegroundWindow() != hwnd:
+            return self._record(SendResult.WINDOW_NOT_READY)
 
         # 3-4. 剪贴板 + 发送 (带重试)
         for attempt in range(1, self._max_retries + 1):
             try:
                 self._copy_to_clipboard(image_path)
-            except Exception:
+            except Win32Error:
                 if attempt < self._max_retries:
                     time.sleep(0.5 * attempt)  # 退避
                 continue
+            except OSError:
+                return self._record(SendResult.IMAGE_FAILED)
             else:
                 # 剪贴板成功 → 模拟粘贴发送
                 time.sleep(0.05)
-                pyautogui.hotkey("ctrl", "v")
-                time.sleep(0.1)
-                pyautogui.press("enter")
+                try:
+                    if win32gui.GetForegroundWindow() != hwnd:
+                        return self._record(SendResult.WINDOW_NOT_READY)
+                    pyautogui.hotkey("ctrl", "v")
+                    time.sleep(0.1)
+                    if win32gui.GetForegroundWindow() != hwnd:
+                        return self._record(SendResult.FOCUS_LOST_AFTER_PASTE)
+                    pyautogui.press("enter")
+                except pyautogui.FailSafeException:
+                    return self._record(SendResult.INPUT_FAILED)
                 return self._record(SendResult.OK)
 
         return self._record(SendResult.CLIPBOARD_FAILED)

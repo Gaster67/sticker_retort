@@ -58,6 +58,10 @@ class CooldownManager:
         """开始冷却"""
         self._start_time = time.monotonic()
 
+    def set_duration(self, duration: float) -> None:
+        """更新当前及后续冷却周期使用的时长。"""
+        self._duration = duration
+
     def is_cooling(self) -> bool:
         """检查是否在冷却中"""
         if self._start_time is None:

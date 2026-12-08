@@ -14,6 +14,7 @@ from io import BytesIO
 
 from PySide6.QtWidgets import (
     QApplication,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QPushButton,
@@ -45,6 +46,9 @@ class StickerButton(QPushButton):
         pix = QPixmap(image_path)
         if not pix.isNull():
             self.setIcon(QIcon(pix))
+        else:
+            self.setEnabled(False)
+            self.setText("无法预览")
         self.setStyleSheet("""
             QPushButton {
                 background: transparent; border: 2px solid transparent;
@@ -106,38 +110,23 @@ class StickerGroupWidget(QWidget):
         right_col = QVBoxLayout()
         right_col.setSpacing(4)
 
-        # 对抗区
-        agg_label = QLabel("😈 对抗")
-        agg_label.setStyleSheet("color: #ff6b6b; font-size: 11px; font-weight: bold;")
-        right_col.addWidget(agg_label)
-        agg_row = QHBoxLayout()
-        agg_row.setSpacing(4)
-        for path in result.aggressive.stickers[:3]:
-            btn = StickerButton(path)
-            btn.clicked_path.connect(lambda p: self.sticker_clicked.emit(p))
-            agg_row.addWidget(btn)
-        # 补空白
-        while agg_row.count() < 3:
-            spacer = QWidget()
-            spacer.setFixedSize(THUMBNAIL_SIZE, THUMBNAIL_SIZE)
-            agg_row.addWidget(spacer)
-        right_col.addLayout(agg_row)
-
-        # 相似区
-        sim_label = QLabel("🐱 相似")
-        sim_label.setStyleSheet("color: #4fc3ff; font-size: 11px; font-weight: bold;")
-        right_col.addWidget(sim_label)
-        sim_row = QHBoxLayout()
-        sim_row.setSpacing(4)
-        for path in result.similar.stickers[:3]:
-            btn = StickerButton(path)
-            btn.clicked_path.connect(lambda p: self.sticker_clicked.emit(p))
-            sim_row.addWidget(btn)
-        while sim_row.count() < 3:
-            spacer = QWidget()
-            spacer.setFixedSize(THUMBNAIL_SIZE, THUMBNAIL_SIZE)
-            sim_row.addWidget(spacer)
-        right_col.addLayout(sim_row)
+        for title, color, paths in (
+            ("😈 对抗", "#ff6b6b", result.aggressive.stickers),
+            ("🐱 相似", "#4fc3ff", result.similar.stickers),
+        ):
+            if not paths:
+                continue
+            zone_label = QLabel(title)
+            zone_label.setStyleSheet(f"color: {color}; font-size: 11px; font-weight: bold;")
+            right_col.addWidget(zone_label)
+            grid = QGridLayout()
+            grid.setSpacing(4)
+            grid.setAlignment(Qt.AlignLeft)
+            for position, path in enumerate(paths):
+                button = StickerButton(path)
+                button.clicked_path.connect(self.sticker_clicked.emit)
+                grid.addWidget(button, position // 3, position % 3)
+            right_col.addLayout(grid)
 
         layout.addLayout(right_col, 1)
 
@@ -215,6 +204,13 @@ class MultiStickerPanel(QWidget):
         self._scroll.setWidget(self._scroll_content)
         layout.addWidget(self._scroll, 1)
 
+        self._send_error = QLabel()
+        self._send_error.setTextFormat(Qt.PlainText)
+        self._send_error.setWordWrap(True)
+        self._send_error.setStyleSheet("color: #ffb9a9;")
+        self._send_error.hide()
+        layout.addWidget(self._send_error)
+
         # 底部按钮
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
@@ -257,12 +253,13 @@ class MultiStickerPanel(QWidget):
 
     # ── 公开方法 ──────────────────────────────────────────────────
 
-    def show_with_results(self, groups: list[tuple]) -> None:
+    def show_with_results(self, groups: list[tuple], *, timeout: float | None = None) -> None:
         """显示多贴图匹配结果。
 
         Args:
             groups: [(query_image: PIL.Image, result: MatchResult), ...]
         """
+        self._send_error.hide()
         # 清空旧内容
         while self._scroll_layout.count() > 1:
             item = self._scroll_layout.takeAt(0)
@@ -279,7 +276,7 @@ class MultiStickerPanel(QWidget):
         self._title.setText(f"😈 识别到 {len(groups)} 个表情包")
 
         # 调整高度
-        panel_h = min(140 + len(groups) * 190, 600)
+        panel_h = min(100 + self._scroll_content.sizeHint().height(), 600)
         self.setFixedHeight(panel_h)
 
         # 定位 + 动画
@@ -294,7 +291,16 @@ class MultiStickerPanel(QWidget):
         self._anim.setStartValue(start_geo)
         self._anim.setEndValue(final_geo)
         self._anim.start()
-        self._timer.start(int(self._timeout * 1000))
+        self._timer.start(int((self._timeout if timeout is None else timeout) * 1000))
+
+    def finish_send(self, error: str = "") -> None:
+        """发送成功后关闭候选；失败时保留候选和错误提示。"""
+        self._timer.stop()
+        if error:
+            self._send_error.setText(error)
+            self._send_error.show()
+        else:
+            self.hide()
 
     # ── 内部 ──────────────────────────────────────────────────────
 
@@ -314,7 +320,6 @@ class MultiStickerPanel(QWidget):
     def _on_sticker_clicked(self, path: str):
         self._timer.stop()
         self.sticker_clicked.emit(path)
-        self.hide()
 
     def _on_dismiss(self):
         self._timer.stop()
@@ -323,8 +328,8 @@ class MultiStickerPanel(QWidget):
 
     def _on_re_recognize(self):
         self._timer.stop()
-        self.re_recognize.emit()
         self.hide()
+        self.re_recognize.emit()
 
     def keyPressEvent(self, event: QKeyEvent):
         if event.key() == Qt.Key_Escape:

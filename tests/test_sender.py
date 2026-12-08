@@ -6,6 +6,8 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch, call
 
 import pytest
+import win32con
+from pywintypes import error as Win32Error
 
 from engine.sender import SendController, SendResult
 
@@ -28,6 +30,11 @@ class TestSendResult:
 
 class TestSendController:
     """SendController 发送控制"""
+
+    @pytest.fixture(autouse=True)
+    def skip_windows_input_delays(self):
+        with patch("engine.sender.time"):
+            yield
 
     @pytest.fixture
     def sample_image_path(self, tmp_path: Path) -> Path:
@@ -139,6 +146,7 @@ class TestSendController:
         """完整发送成功路径 → OK, 调用 Ctrl+V 和 Enter"""
         mock_win32gui.FindWindow.return_value = 0xABC123
         mock_win32gui.GetWindowText.return_value = "微信"
+        mock_win32gui.GetForegroundWindow.return_value = 0xABC123
 
         # mock PIL Image.open
         mock_pil_img = MagicMock()
@@ -151,13 +159,14 @@ class TestSendController:
         assert result == SendResult.OK
         # 验证流程
         mock_win32gui.SetForegroundWindow.assert_called_once_with(0xABC123)
-        mock_clipboard.OpenClipboard.assert_called_once()
+        mock_clipboard.OpenClipboard.assert_called_once_with(mock_win32gui.CreateWindow.return_value)
         mock_clipboard.EmptyClipboard.assert_called_once()
         mock_clipboard.SetClipboardData.assert_called_once()
         # 验证 Ctrl+V 和 Enter
         mock_pyautogui.hotkey.assert_any_call("ctrl", "v")
         mock_pyautogui.press.assert_any_call("enter")
         mock_clipboard.CloseClipboard.assert_called_once()
+        mock_win32gui.DestroyWindow.assert_called_once_with(mock_win32gui.CreateWindow.return_value)
 
     @patch("engine.sender.win32gui")
     @patch("engine.sender.win32clipboard")
@@ -170,13 +179,14 @@ class TestSendController:
         """剪贴板操作失败 → 重试, 仍然失败 → CLIPBOARD_FAILED"""
         mock_win32gui.FindWindow.return_value = 0xABC123
         mock_win32gui.GetWindowText.return_value = "微信"
+        mock_win32gui.GetForegroundWindow.return_value = 0xABC123
 
         mock_pil_img = MagicMock()
         mock_pil_img.convert.return_value = mock_pil_img
         mock_Image.open.return_value.__enter__.return_value = mock_pil_img
 
         # 让 OpenClipboard 持续失败
-        mock_clipboard.OpenClipboard.side_effect = Exception("clipboard busy")
+        mock_clipboard.OpenClipboard.side_effect = Win32Error(5, "OpenClipboard", "clipboard busy")
 
         ctrl = SendController(window_title="微信", max_retries=2)
         result = ctrl.send_image(sample_image_path)
@@ -196,13 +206,14 @@ class TestSendController:
         """剪贴板第一次失败, 重试成功 → OK"""
         mock_win32gui.FindWindow.return_value = 0xABC123
         mock_win32gui.GetWindowText.return_value = "微信"
+        mock_win32gui.GetForegroundWindow.return_value = 0xABC123
 
         mock_pil_img = MagicMock()
         mock_pil_img.convert.return_value = mock_pil_img
         mock_Image.open.return_value.__enter__.return_value = mock_pil_img
 
         # 第一次失败, 第二次成功
-        mock_clipboard.OpenClipboard.side_effect = [Exception("busy"), None]
+        mock_clipboard.OpenClipboard.side_effect = [Win32Error(5, "OpenClipboard", "busy"), None]
 
         ctrl = SendController(window_title="微信", max_retries=2)
         result = ctrl.send_image(sample_image_path)
@@ -225,6 +236,7 @@ class TestSendController:
         """多次发送 → history 正确记录每条结果"""
         mock_win32gui.FindWindow.return_value = 0xABC123
         mock_win32gui.GetWindowText.return_value = "微信"
+        mock_win32gui.GetForegroundWindow.return_value = 0xABC123
 
         mock_pil_img = MagicMock()
         mock_pil_img.convert.return_value = mock_pil_img
@@ -237,7 +249,7 @@ class TestSendController:
         assert result1 == SendResult.OK
 
         # 第二次让 clipboard 失败
-        mock_clipboard.OpenClipboard.side_effect = Exception("busy")
+        mock_clipboard.OpenClipboard.side_effect = Win32Error(5, "OpenClipboard", "busy")
         result2 = ctrl.send_image(sample_image_path)
         assert result2 == SendResult.CLIPBOARD_FAILED
 
@@ -257,6 +269,7 @@ class TestSendController:
         """history 超过 100 条时自动裁剪"""
         mock_win32gui.FindWindow.return_value = 0xABC123
         mock_win32gui.GetWindowText.return_value = "微信"
+        mock_win32gui.GetForegroundWindow.return_value = 0xABC123
         mock_pil_img = MagicMock()
         mock_pil_img.convert.return_value = mock_pil_img
         mock_Image.open.return_value.__enter__.return_value = mock_pil_img
@@ -281,9 +294,9 @@ class TestSendController:
         sample_image_path,
     ):
         """_copy_to_clipboard 将 PIL Image 转 BMP 后通过 CF_DIB 设置"""
-        from engine.sender import win32clipboard as real_clipboard
         mock_win32gui.FindWindow.return_value = 0xABC123
         mock_win32gui.GetWindowText.return_value = "微信"
+        mock_win32gui.GetForegroundWindow.return_value = 0xABC123
 
         mock_pil_img = MagicMock()
         mock_pil_img.convert.return_value = mock_pil_img
@@ -298,4 +311,19 @@ class TestSendController:
         mock_pil_img.convert.assert_called_once_with("RGB")
         mock_clipboard.SetClipboardData.assert_called_once()
         args, _ = mock_clipboard.SetClipboardData.call_args
-        assert args[0] == real_clipboard.CF_DIB
+        assert args[0] == win32con.CF_DIB
+
+    @pytest.mark.parametrize(("foreground_windows", "expected", "pasted"), [
+        ([20], SendResult.WINDOW_NOT_READY, False),
+        ([10, 20], SendResult.WINDOW_NOT_READY, False),
+        ([10, 10, 20], SendResult.FOCUS_LOST_AFTER_PASTE, True),
+    ])
+    def test_losing_focus_stops_input(self, sample_image_path, foreground_windows, expected, pasted):
+        sender = SendController()
+        with patch("engine.sender.win32gui") as gui, patch("engine.sender.pyautogui") as keyboard, \
+             patch.object(sender, "_copy_to_clipboard"), patch.object(sender, "find_window") as find:
+            gui.GetForegroundWindow.side_effect = foreground_windows
+            assert sender.send_image(sample_image_path, hwnd=10) is expected
+            find.assert_not_called()
+            assert keyboard.hotkey.called is pasted
+            keyboard.press.assert_not_called()

@@ -1,5 +1,6 @@
 """测试 StickerIndex FAISS 索引管理"""
 import tempfile
+import json
 from pathlib import Path
 import pytest
 import numpy as np
@@ -83,3 +84,24 @@ class TestStickerIndex:
         fake_embeddings = np.random.randn(3, 128).astype(np.float32)  # 3 != 5
         with pytest.raises(ValueError):
             idx.build(sample_images, embeddings=fake_embeddings)
+
+    def test_load_relocates_legacy_builtin_paths(self, tmp_path):
+        data_dir = tmp_path / "新位置" / "data"
+        builtin_dir = data_dir / "builtin_stickers"
+        sticker = builtin_dir / "ChineseBQB" / "表情.png"
+        sticker.parent.mkdir(parents=True)
+        Image.new("RGB", (8, 8)).save(sticker)
+        index = StickerIndex(data_dir, dimension=2)
+        index.build([sticker], np.array([[1, 0]], dtype=np.float32))
+        index.save()
+        paths_file = data_dir / "paths.json"
+        assert json.loads(paths_file.read_text(encoding="utf-8")) == ["builtin_stickers/ChineseBQB/表情.png"]
+
+        paths_file.write_text(json.dumps([r"E:\旧目录\data\builtin_stickers\ChineseBQB\表情.png"]),
+                              encoding="utf-8")
+        index.load(builtin_dir=builtin_dir)
+        assert index.get_path(0) == str(sticker)
+        assert index.search(np.array([1, 0]))[0].tolist() == [1.0]
+        sticker.unlink()
+        with pytest.raises(FileNotFoundError, match="缺少 1 张"):
+            index.load(builtin_dir=builtin_dir)

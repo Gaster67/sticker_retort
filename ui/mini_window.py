@@ -44,7 +44,7 @@ class MiniWindow(QWidget):
         )
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setAttribute(Qt.WA_ShowWithoutActivating)
-        self.setFixedSize(240, 130)
+        self.setFixedSize(260, 170)
 
         # ── 布局 ────────────────────────────────────────────────
         outer = QVBoxLayout(self)
@@ -87,6 +87,12 @@ class MiniWindow(QWidget):
         """)
         self._btn.clicked.connect(self._on_detect)
         layout.addWidget(self._btn)
+
+        self._status = QLabel("打开微信聊天窗口后开始检测")
+        self._status.setTextFormat(Qt.PlainText)
+        self._status.setWordWrap(True)
+        self._status.setStyleSheet("color: #ddd; font-size: 12px;")
+        layout.addWidget(self._status)
 
         # 底部链接行
         bottom = QHBoxLayout()
@@ -132,8 +138,9 @@ class MiniWindow(QWidget):
             self._btn.setEnabled(True)
 
     def show_message(self, title: str, msg: str) -> None:
-        """简单状态提示 — 暂时无操作，保留接口兼容旧 tray API。"""
-        pass
+        """在控制面板显示当前状态。"""
+        self._status.setText(msg or title)
+        self._status.setToolTip(msg or title)
 
     # ── 内部 ──────────────────────────────────────────────────────
 
